@@ -173,3 +173,92 @@ Content-Type: application/json
 
 ###
 GET {{host}}/api/daily-report?section=清河三段&day=2026-07-15
+
+### =========================================================================
+### 改报 / 换队示例（独立河段，版号从 1 开始；重跑请更换 @section2）
+### 汇算加速表保证：改报只读该队原始报单；换队只读新增/撤下队伍的原始报单。
+### =========================================================================
+
+@section2 = swap-demo-001
+
+### 12. 应报表 v1：默认 team-1 负责全天
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "version": 1,
+  "default_teams": ["team-1"]
+}
+
+### 12.1 team-1 报单 v1：8 时报 X-8/2，其余小时零报
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all",
+  "hours": {"8": [{"number": "X-8", "level": 2}]}
+}
+
+### 12.2 team-2 报单 v1：8 时报 X-8/5（此时 team-2 不负责任何小时，不影响日报）
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/reports/team-2
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all",
+  "hours": {"8": [{"number": "X-8", "level": 5}]}
+}
+
+### 12.3 team-2 改报 v2：8 时改为 X-8/3（仍不负责，日报不变）
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/reports/team-2
+Content-Type: application/json
+
+{
+  "version": 2,
+  "empty_hours": "all",
+  "hours": {"8": [{"number": "X-8", "level": 3}]}
+}
+
+### 13. 换队：应报表 v2，8 时改由 team-1 + team-2 负责
+###     => 立即采信 team-2 此前交的最新版 v2（X-8/3），与 team-1 的 2 冲突；
+###        响应 recomputed_hours 应只有 [8]
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "version": 2,
+  "default_teams": ["team-1"],
+  "hours": {"8": ["team-1", "team-2"]}
+}
+
+### 13.1 查看 8 时：conflict，conflict_numbers=["X-8"]，danger_count=null
+GET {{host}}/api/sections/{{section2}}/days/{{day}}/hours/8
+
+### 14. 改报解除冲突：team-2 v3 改报 X-8/2（与 team-1 一致）
+###     => 按原口径恢复计数：ok，danger_count=1（同号同级只算一次）
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/reports/team-2
+Content-Type: application/json
+
+{
+  "version": 3,
+  "empty_hours": "all",
+  "hours": {"8": [{"number": "X-8", "level": 2}]}
+}
+
+### 14.1 再查 8 时：ok / danger_count=1
+GET {{host}}/api/sections/{{section2}}/days/{{day}}/hours/8
+
+### 15. 换队撤人：应报表 v3，8 时撤下 team-1（其 8 时仍报 X-8/2）
+###     => team-2 仍报同号同级，该等级继续参与汇算：danger_count 仍为 1
+PUT {{host}}/api/sections/{{section2}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "version": 3,
+  "default_teams": ["team-1"],
+  "hours": {"8": ["team-2"]}
+}
+
+### 15.1 再查 8 时：ok / danger_count=1（team-2 的 X-8/2 继续算）
+GET {{host}}/api/sections/{{section2}}/days/{{day}}/hours/8

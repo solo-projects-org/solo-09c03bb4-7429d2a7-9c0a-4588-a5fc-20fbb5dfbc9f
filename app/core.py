@@ -67,28 +67,27 @@ def report_changed_hours(
     return changed
 
 
-def compute_hour_result(
+def compute_hour_result_from_entries(
     hour: int,
-    responsible_teams: list[str],
-    latest_maps: dict[str, dict[str, Any] | None],
+    team_entries: list[tuple[str, Any]],
 ) -> dict[str, Any]:
-    """计算单个小时的日报结果。
+    """由各负责队在某小时的“消化后条目”合并出小时结果。
 
-    latest_maps[team] 为该队最新报单的 hours 映射；
-    None 或缺少该小时键 => 缺报（漏填/未交单）。
+    team_entries: [(队伍, [(险情号, 等级键), ...] | None)]，按应报表队伍顺序；
+    条目为 None 表示该队缺报（漏填/未交单）。条目应是去重后的
+    (number_key, level_key) 对（见 entries_fingerprint），与原始明细逐项
+    消化等价，但调用方无需回扫原始报单。
     """
     missing_teams: list[str] = []
     # 险情号 -> 该号出现过的等级集合（"" 表示未填等级）
     levels_by_number: dict[str, set[str]] = {}
 
-    for team in responsible_teams:
-        hour_map = latest_maps.get(team)
-        if hour_map is None or str(hour) not in hour_map:
+    for team, pairs in team_entries:
+        if pairs is None:
             missing_teams.append(team)
             continue
-        for entry in hour_map[str(hour)]:
-            n = number_key(entry["number"])
-            levels_by_number.setdefault(n, set()).add(level_key(entry.get("level")))
+        for number, level in pairs:
+            levels_by_number.setdefault(number_key(number), set()).add(level_key(level))
 
     conflict_numbers: list[str] = []
     conflict_details: list[dict[str, Any]] = []
@@ -144,3 +143,24 @@ def compute_hour_result(
         "conflict_details": conflict_details,
     }
     return result
+
+
+def compute_hour_result(
+    hour: int,
+    responsible_teams: list[str],
+    latest_maps: dict[str, dict[str, Any] | None],
+) -> dict[str, Any]:
+    """兼容接口：直接从各队最新报单的 hours 映射计算（需逐条消化原始明细）。
+
+    latest_maps[team] 为该队最新报单的 hours 映射；
+    None 或缺少该小时键 => 缺报（漏填/未交单）。
+    写路径的增量重算请使用 compute_hour_result_from_entries + 加速表。
+    """
+    team_entries: list[tuple[str, Any]] = []
+    for team in responsible_teams:
+        hour_map = latest_maps.get(team)
+        if hour_map is None or str(hour) not in hour_map:
+            team_entries.append((team, None))
+        else:
+            team_entries.append((team, entries_fingerprint(hour_map[str(hour)])))
+    return compute_hour_result_from_entries(hour, team_entries)

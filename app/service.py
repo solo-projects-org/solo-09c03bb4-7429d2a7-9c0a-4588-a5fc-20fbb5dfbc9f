@@ -64,10 +64,105 @@ def _latest_report_map(
     return _loads(row["hours_json"]) if row is not None else None
 
 
+def _latest_report_version_and_map(
+    conn: sqlite3.Connection, section: str, day: str, team: str
+) -> tuple[int | None, dict[str, Any] | None]:
+    """(最新版号, hours 映射)；该队无报单时为 (None, None)。"""
+    row = get_latest_report_row(conn, section, day, team)
+    if row is None:
+        return None, None
+    return row["version"], _loads(row["hours_json"])
+
+
 def _latest_report_maps(
     conn: sqlite3.Connection, section: str, day: str, teams: list[str] | set[str]
 ) -> dict[str, dict[str, Any] | None]:
     return {team: _latest_report_map(conn, section, day, team) for team in teams}
+
+
+# ------------------------------------------------------------------ 汇算加速表
+#
+# hourly_team_state 保存“当前负责 (小时, 队伍) 的最新报单消化结果”：
+#   - 改报：只更新提交队伍自己的行（只读本队原始报单）；
+#   - 换队：新增队伍补建行（只读新增队伍的原始报单），撤下队伍删行，
+#     未变动的队伍零读取；
+#   - 重算某小时：只 SELECT 本表该小时的行，绝不回扫 report_versions。
+# 状态行与单据新版、hourly_result 在同一事务内提交/回滚。
+
+def _upsert_team_hour_state(
+    conn: sqlite3.Connection,
+    section: str,
+    day: str,
+    hour: int,
+    team: str,
+    hour_map: dict[str, Any] | None,
+    report_version: int | None,
+    now: str,
+) -> None:
+    """把某队最新报单在指定小时的消化结果写入加速表（缺键=缺报）。"""
+    if hour_map is None or str(hour) not in hour_map:
+        status, pairs = "missing", []
+    else:
+        status = "reported"
+        pairs = [list(p) for p in core.entries_fingerprint(hour_map[str(hour)])]
+    conn.execute(
+        """
+        INSERT INTO hourly_team_state
+            (section, day, hour, team, report_version, status, entries_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(section, day, hour, team) DO UPDATE SET
+            report_version = excluded.report_version,
+            status         = excluded.status,
+            entries_json   = excluded.entries_json,
+            updated_at     = excluded.updated_at
+        """,
+        (section, day, hour, team, report_version, status, _dumps(pairs), now),
+    )
+
+
+def _delete_team_hour_state(
+    conn: sqlite3.Connection, section: str, day: str, hour: int, team: str
+) -> None:
+    conn.execute(
+        """DELETE FROM hourly_team_state
+            WHERE section = ? AND day = ? AND hour = ? AND team = ?""",
+        (section, day, hour, team),
+    )
+
+
+def _ensure_state_built(
+    conn: sqlite3.Connection,
+    section: str,
+    day: str,
+    obligation_hours: dict[str, list[str]],
+    now: str,
+) -> bool:
+    """老库升级的一次性补建：已有应报表但加速表为空时，按现行应报表
+    从各负责队最新报单重建全部 24 小时状态（同一事务内，免重报）。
+
+    稳态下只是一个主键前缀探测查询，不触碰任何原始报单。
+    """
+    exists = conn.execute(
+        """SELECT 1 FROM hourly_team_state
+            WHERE section = ? AND day = ? LIMIT 1""",
+        (section, day),
+    ).fetchone()
+    if exists is not None:
+        return False
+    all_teams: set[str] = set()
+    for h in range(24):
+        all_teams.update(obligation_hours[str(h)])
+    maps = {
+        team: _latest_report_version_and_map(conn, section, day, team)
+        for team in all_teams
+    }
+    for h in range(24):
+        for team in obligation_hours[str(h)]:
+            ver, team_map = maps[team]
+            _upsert_team_hour_state(
+                conn, section, day, h, team, team_map, ver, now
+            )
+    return True
 
 
 # ------------------------------------------------------------------ recompute
@@ -80,18 +175,36 @@ def recompute_hours(
     obligation_hours: dict[str, list[str]],
     obligation_version: int,
 ) -> None:
-    """在当前事务内重算并整体覆盖指定小时的物化结果（不沿用旧数）。"""
+    """在当前事务内重算并整体覆盖指定小时的物化结果（不沿用旧数）。
+
+    只读 hourly_team_state（各负责队最新报单的消化结果），
+    不回扫任何队伍的原始报单（report_versions）。
+    """
     if not hours:
         return
-    all_teams: set[str] = set()
-    for h in hours:
-        all_teams.update(obligation_hours[str(h)])
-    maps = _latest_report_maps(conn, section, day, all_teams)
     now = utc_now_iso()
+    marks = ", ".join("?" for _ in hours)
+    rows = conn.execute(
+        f"""SELECT hour, team, status, entries_json
+              FROM hourly_team_state
+             WHERE section = ? AND day = ? AND hour IN ({marks})""",
+        (section, day, *hours),
+    ).fetchall()
+    state_by_hour: dict[int, dict[str, sqlite3.Row]] = {}
+    for r in rows:
+        state_by_hour.setdefault(r["hour"], {})[r["team"]] = r
 
     for h in hours:
-        teams = obligation_hours[str(h)]
-        result = core.compute_hour_result(h, teams, maps)
+        hour_state = state_by_hour.get(h, {})
+        team_entries: list[tuple[str, Any]] = []
+        for team in obligation_hours[str(h)]:
+            st = hour_state.get(team)
+            if st is None or st["status"] != "reported":
+                # 无状态行（不应发生）按缺报处理：绝不虚构险情数
+                team_entries.append((team, None))
+            else:
+                team_entries.append((team, _loads(st["entries_json"])))
+        result = core.compute_hour_result_from_entries(h, team_entries)
         conn.execute(
             """
             INSERT INTO hourly_result
@@ -189,6 +302,32 @@ def submit_obligation(
             (section, day, version, _dumps(hours), now),
         )
 
+        # 老库升级：已有应报表但还没有加速状态时，先按旧应报表一次性补建。
+        if old_hours is not None:
+            _ensure_state_built(conn, section, day, old_hours, now)
+
+        # 换队维护加速表：只读“新增队伍”的原始报单；撤下队伍直接删行；
+        # 未变动的队伍完全不读。首次提交时所有队伍都视为新增。
+        map_cache: dict[str, tuple[int | None, dict[str, Any] | None]] = {}
+        for h in changed:
+            old_teams = old_hours[str(h)] if old_hours is not None else []
+            new_teams = hours[str(h)]
+            old_set = set(old_teams)
+            new_set = set(new_teams)
+            for team in old_teams:
+                if team not in new_set:
+                    _delete_team_hour_state(conn, section, day, h, team)
+            for team in new_teams:
+                if team not in old_set:
+                    if team not in map_cache:
+                        map_cache[team] = _latest_report_version_and_map(
+                            conn, section, day, team
+                        )
+                    ver, team_map = map_cache[team]
+                    _upsert_team_hour_state(
+                        conn, section, day, h, team, team_map, ver, now
+                    )
+
         # 与应报表写入在同一事务：日报重算同时生效，失败整体回滚。
         recompute_hours(conn, section, day, changed, hours, version)
         daily_report = _build_daily_report(conn, section, day)
@@ -251,8 +390,14 @@ def submit_report(
         skipped_not_responsible: list[int] = []
         if ob_row is not None:
             ob_hours = _loads(ob_row["hours_json"])
+            # 老库升级：首个写入事务内一次性补建加速表（免重报）。
+            _ensure_state_built(conn, section, day, ob_hours, now)
             for h in content_changed:
                 if team in ob_hours[str(h)]:
+                    # 只更新本队状态行；其他负责队的原始报单零读取。
+                    _upsert_team_hour_state(
+                        conn, section, day, h, team, hours_map, version, now
+                    )
                     recomputed.append(h)
                 else:
                     skipped_not_responsible.append(h)

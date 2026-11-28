@@ -14,6 +14,17 @@
 应报表/报单写入后，在**同一个 SQLite 事务**内增量重算受影响小时并更新物化结果表；
 **查日报只读物化表，不重扫报单**（有 SQL 追踪测试佐证）。
 
+写入路径另维护一张**汇算加速表** `hourly_team_state`（当前负责「小时 × 队伍」对
+其最新版报单在该小时的消化结果：去重排序的 `(险情号, 等级)` 对 + 缺报标记）：
+
+- **改报**：只读提交队伍自己的原始报单（版号校验 + 差异比对所需），
+  只更新本队状态行；重算只读加速表，**不重读其他负责队的整日报单**。
+- **换队**：只读该小时**新增队伍**的原始报单（立即采信其此前交的最新版），
+  撤下队伍直接删状态行，未变动的队伍零读取。
+- 加速表与单据新版、日报结果在**同一事务**生效；写失败整体回滚，查询与下次
+  汇算仍以旧状态为准。已有 SQLite 库升级后自动建表，首个写入事务内一次性
+  补建加速数据，**无需重报**。
+
 ---
 
 ## 1. Docker Compose 启动（推荐）
@@ -83,6 +94,34 @@ curl -X PUT $B/reports/team-1 -H 'Content-Type: application/json' -d '{
 # 日报：此时 8 时二队未交单 -> status=missing, danger_count=null（不是 0）
 curl $B/daily-report | python3 -m json.tool
 ```
+
+### 改报与换队示例
+
+```bash
+B=http://localhost:8000/api/sections/demo/days/2026-07-15
+
+# 改报：team-1 只改 8 时（v2）。汇算只读 team-1 自己的原始报单，
+# 只重算 8 时；其他负责队的整日报单不重读。
+curl -X PUT $B/reports/team-1 -H 'Content-Type: application/json' -d '{
+  "version": 2, "empty_hours": "all",
+  "hours": {"8": [{"number": "X-8", "level": 3}]}
+}'
+# 响应里 recomputed_hours == [8]
+
+# 换队：8 时负责队改为 team-1 + team-2（应报表 v2）。
+# 汇算只读新上的 team-2 此前交的最新版报单；撤下/未动的队伍零读取。
+curl -X PUT $B/obligation -H 'Content-Type: application/json' -d '{
+  "version": 2, "default_teams": ["team-1"],
+  "hours": {"8": ["team-1", "team-2"]}
+}'
+# 响应里 recomputed_hours == [8]；若 team-2 此前最新版与 team-1 等级不一致，
+# 该小时立即变为 conflict 并列出 conflict_numbers。
+
+curl $B/hours/8 | python3 -m json.tool
+```
+
+更完整的「换队后立即采信新负责队最新版 → 改报解除冲突 → 撤人后同号同级仍继续算」
+链路见 `requests.http` 第 12–15 节（可逐条发送）。
 
 ---
 
@@ -178,7 +217,12 @@ GET      /api/reports?section=...&day=...&team=...
 | 缺报/冲突不沿用旧数 | 重算用 `INSERT ... ON CONFLICT DO UPDATE` **整体覆盖** `result_json/count/status`，异常小时 count 写 NULL |
 | 递增版号受理 | 事务内读最新版号 → 校验 `provided > latest`，冲突返回 409；主键兜底并发 |
 | 只重算有变小时 | 应报表比对各小时负责队集合；报单比对该队每小时内容指纹（顺序无关，且区分「漏填哨兵」与 `[]`）；响应回显 `recomputed_hours` |
-| 更正与日报同时生效、失败保留原状 | 写新版 + 重算 + 读新日报在 `BEGIN IMMEDIATE` 同一事务，异常 `ROLLBACK`（有 monkeypatch 故障注入测试） |
+| 改报只读该队原始报单 | 报单写入只 SELECT 本队最新版（1 次）；重算只读加速表 `hourly_team_state`，不碰其他队报单（SQL 追踪测试：5 支负责队时改报仍只有 1 次报单 SELECT） |
+| 换队只读增/撤队报单 | 应报表换队时按小时比对新旧负责队集合：新增队伍各 SELECT 1 次最新版补建状态行，撤下队伍只删状态行（0 次报单读取），未变动队伍零读取 |
+| 换队即采新队最新版 | 新负责队补建状态行时取其 `MAX(version)` 报单在该小时的消化结果，同事务参与重算 |
+| 同号同级持续参与 | 重算合并当前全部负责队状态行：只要仍有负责队报同号同级即计一次；冲突解除后按原口径恢复计数；仍缺报的小时 `danger_count=null` |
+| 更正与日报同时生效、失败保留原状 | 写新版 + 加速表维护 + 重算 + 读新日报在 `BEGIN IMMEDIATE` 同一事务，异常 `ROLLBACK`（有 monkeypatch 故障注入测试，含加速表回滚断言） |
+| 老库升级免重报 | `hourly_team_state` 随 schema 自动创建；首个写入事务发现加速表为空时按现行应报表一次性补建（同事务），之后回到稳态增量路径 |
 | 查日报不重扫报单 | 读路径仅 `SELECT hourly_result / obligation_versions`；测试用 SQLite trace 断言 SQL 不出现 `report_versions` |
 | 查日报快 | 每 河段+日 固定 24 行物化结果，与报单版本数量无关 |
 
@@ -190,12 +234,12 @@ app/
   api.py            # 路由 + 多种路径别名
   normalization.py  # 宽容输入解析/校验 -> 规范结构
   core.py           # 纯领域逻辑：指纹、增量差异、去重/冲突/缺报判定
-  service.py        # 用例 + SQLite 事务 + 物化读写
-  db.py             # 连接、schema、事务
+  service.py        # 用例 + SQLite 事务 + 加速表/物化读写
+  db.py             # 连接、schema（含 hourly_team_state 加速表）、事务
   errors.py         # 404/409/422 统一错误体
 scripts/smoke_test.py, scripts/demo.sh
 requests.http
-tests/              # 56 个 pytest 用例
+tests/              # 66 个 pytest 用例
 Dockerfile, docker-compose.yml, requirements*.txt
 ```
 
@@ -203,16 +247,22 @@ Dockerfile, docker-compose.yml, requirements*.txt
 
 ## 6. 实测结果
 
-在本仓库开发环境（Python 3.11，独立 venv 安装 `requirements-dev.txt`）实测：
+在本仓库开发环境（Python 3.11，按 `requirements-dev.txt` 锁定依赖）实测：
 
-- `pytest`：**56 passed**，覆盖缺报≠零、零报/漏填、只采最新、跨队去重、
+- `pytest`：**66 passed**，覆盖缺报≠零、零报/漏填、只采最新、跨队去重、
   等级冲突、缺报+冲突并存、版号 409、增量重算集合、更正不沿用旧数、
-  故障注入回滚、查日报 SQL 不碰报单表、UTC 日/河段隔离、中文与别名路径等。
+  故障注入回滚（含加速表回滚）、查日报 SQL 不碰报单表、UTC 日/河段隔离、
+  中文与别名路径，以及本次新增的：
+  - 改报时 `report_versions` 仅 1 次 SELECT（本队），与负责队数量无关；
+  - 换队时仅新增队伍各 1 次 SELECT，纯撤人 0 次；
+  - 换队即采新负责队此前交的最新版、同号同级持续参与、冲突解除恢复计数；
+  - 老库（无加速表）升级后查询照旧、首个写入事务补建加速表且结果正确。
 - 真实 `uvicorn` 进程 + 文件 SQLite：`scripts/smoke_test.py`
-  **20 项端到端断言全部通过**；`scripts/demo.sh` 输出的 3/8/9/10/11 时结果、
-  `recomputed=[5]`、409 均符合预期。
+  **23 项端到端断言全部通过**；`scripts/demo.sh` 的 3/8/9/10/11 时结果、
+  `recomputed=[5]`/`[10]`/`[8]`、换队后 10 时 `ok/1`、409 均符合预期。
 - 杀掉进程用同一 SQLite 文件重启后，日报数据仍在（持久化验证通过）；
-  根级 `main:app` 入口与 `app.main:app` 均可用。
+  手工删除加速表模拟老库后重启：查询无需重报、首次写入即补建加速表
+  （补建行数与应报表负责队格子数一致）。
 - `docker-compose.yml` YAML 解析通过，healthcheck 命令在等价环境退出码 0。
 
 ## 7. 未完成项 / 限制（如实说明）
@@ -222,6 +272,9 @@ Dockerfile, docker-compose.yml, requirements*.txt
   Python 3.11 + 锁定依赖 + 真实 uvicorn/SQLite 完成等价运行验证，
   Compose 文件仅通过 YAML 与命令检查。首次在有 Docker 的机器上构建时，
   需联网拉取 `python:3.11-slim` 与 pip 包。
+- 老库升级后的**首个写入事务**会为该 河段+日 一次性补建加速表
+  （读取当日全部负责队的最新报单各一次）；这是一次性迁移成本，
+  之后所有写入都走增量路径。补建与触发它的写入在同一事务，失败一起回滚。
 - 未做鉴权/多租户/限流；按题设是内部日报 API。SQLite 写事务已串行化，
   Compose 默认单 uvicorn 进程；若要多 worker/多实例，建议换 Postgres。
 - 未保留日报的历史快照版本（只保留应报表与报单的全版本，以及当前物化结果）；

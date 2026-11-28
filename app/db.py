@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS hourly_result (
     PRIMARY KEY (section, day, hour)
 ) WITHOUT ROWID;
 
+-- 汇算加速表：当前负责 (小时, 队伍) 对其“最新版报单”在该小时的消化结果。
+-- 改报只更新本队行、换队只增删涉及队伍的行；重算小时只读本表，
+-- 不再回扫其他负责队的原始报单（report_versions）。
+-- 与单据新版、hourly_result 在同一事务内生效；老库升级后由首个写入事务
+-- 一次性按需补建，无需重报。
+CREATE TABLE IF NOT EXISTS hourly_team_state (
+    section        TEXT NOT NULL,
+    day            TEXT NOT NULL,
+    hour           INTEGER NOT NULL,
+    team           TEXT NOT NULL,
+    report_version INTEGER,              -- 采信的报单版号；NULL=该队尚未交单
+    status         TEXT NOT NULL,        -- reported | missing（漏填/未交单）
+    entries_json   TEXT NOT NULL,        -- [["X-8","2"], ...] 去重排序的 (险情号, 等级) 对
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (section, day, hour, team)
+) WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS idx_report_latest
     ON report_versions (section, day, team, version DESC);
 """

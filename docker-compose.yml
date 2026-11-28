@@ -1,7 +1,7 @@
 services:
   flood-api:
     build: .
-    image: flood-daily-report-api:1.0.0
+    image: flood-daily-report-api:1.1.0
     container_name: flood-daily-report-api
     ports:
       - "8000:8000"

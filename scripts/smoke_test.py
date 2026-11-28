@@ -210,6 +210,29 @@ def main() -> int:
           h8b["status"] == "ok" and h8b["danger_count"] == 1,
           json.dumps(h8b, ensure_ascii=False))
 
+    # 5.5) 换队：10 时 [team-1,team-3] -> [team-2,team-3] -------------------
+    status, swap = cli.put(base + "/obligation", {
+        "version": 3,
+        "default_teams": ["team-1"],
+        "hours": {
+            "5": ["team-1", "team-2"],
+            "8": ["team-1", "team-2"],
+            "9": ["team-2"],
+            "10": ["team-2", "team-3"],
+            "11": ["team-1", "team-2", "team-3"],
+        },
+    })
+    check("换队 v3 -> 200", status == 200, f"{status} {swap}")
+    check("只有 10 时负责队变化 => recomputed=[10]",
+          swap.get("recomputed_hours") == [10], str(swap.get("recomputed_hours")))
+
+    _, h10b = cli.get(base + "/hours/10")
+    check("10 时：立即采信新负责队 team-2 此前交的最新版（10 时零报）=> ok / 1",
+          h10b["status"] == "ok"
+          and h10b["danger_count"] == 1
+          and h10b["dangers"] == [{"number": "X-10", "level": "3"}],
+          json.dumps(h10b, ensure_ascii=False))
+
     # 6) 扁平 query 路径 -----------------------------------------------
     status, flat = cli.call(
         "GET", f"/api/daily-report?section={section}&day={DAY}"

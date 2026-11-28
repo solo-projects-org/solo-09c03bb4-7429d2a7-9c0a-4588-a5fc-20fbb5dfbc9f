@@ -85,6 +85,33 @@ curl -fsS -X PUT "$B/obligation" -H 'Content-Type: application/json' -d '{
 }' | python3 -c 'import sys,json; d=json.load(sys.stdin); print("recomputed:", d["recomputed_hours"])'
 curl -fsS "$B/hours/5" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("5时 =>", d["status"], "count =", d["danger_count"])'
 
+echo; echo "==> 6.5) 换队 v3：10 时负责队 [team-1,team-3] -> [team-2,team-3]"
+echo "    汇算只读新上的 team-2 的原始报单（其此前 v1 里 10 时是零报），team-1/team-3 不重读"
+curl -fsS -X PUT "$B/obligation" -H 'Content-Type: application/json' -d '{
+  "version": 3,
+  "default_teams": ["team-1"],
+  "hours": {
+    "5":  ["team-1","team-2"],
+    "8":  ["team-1","team-2"],
+    "9":  ["team-2"],
+    "10": ["team-2","team-3"],
+    "11": ["team-1","team-2","team-3"]
+  }
+}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print("recomputed:", d["recomputed_hours"])'
+curl -fsS "$B/hours/10" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("10时 =>", d["status"], "count =", d["danger_count"], "dangers =", d["dangers"])'
+
+echo; echo "==> 6.6) 改报：team-1 只改 8 时（v2），汇算只读 team-1 自己的报单"
+curl -fsS -X PUT "$B/reports/team-1" -H 'Content-Type: application/json' -d '{
+  "version": 2,
+  "empty_hours": "all",
+  "hours": {
+    "8":  [],
+    "10": [{"number":"X-10","level":2}],
+    "11": [{"number":"X-11","level":1}]
+  }
+}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print("accepted v"+str(d["version"]), "recomputed:", d["recomputed_hours"])'
+curl -fsS "$B/hours/8" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("8时 =>", d["status"], "count =", d["danger_count"], "（team-2 仍报 X-8/2，继续参与汇算）")'
+
 echo; echo "==> 7) 版号倒退提交应返回 409"
 CODE=$(curl -s -o /tmp/flood-409.json -w '%{http_code}' -X PUT "$B/obligation" \
   -H 'Content-Type: application/json' -d '{"version":1,"default_teams":["team-1"]}')
